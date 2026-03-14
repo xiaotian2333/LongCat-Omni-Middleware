@@ -1,0 +1,407 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+type Config struct {
+	UpstreamBase      string
+	OutputModalities  []string
+	AssistantHackMode string // "assistant_to_user", "only_system_and_last_user", "none"
+	AssistantPrefix   string
+}
+
+type OmniProxy struct {
+	cfg    Config
+	proxy  *httputil.ReverseProxy
+	target *url.URL
+}
+
+func NewOmniProxy(cfg Config) (*OmniProxy, error) {
+	if cfg.UpstreamBase == "" {
+		cfg.UpstreamBase = "https://api.longcat.chat/openai"
+	}
+	if cfg.AssistantHackMode == "" {
+		cfg.AssistantHackMode = "assistant_to_user"
+	}
+	if cfg.AssistantPrefix == "" {
+		cfg.AssistantPrefix = "[以下内容原本是 assistant 的历史回复]\n"
+	}
+
+	target, err := url.Parse(cfg.UpstreamBase)
+	if err != nil {
+		return nil, err
+	}
+
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.Director = func(req *http.Request) {
+		req.URL.Scheme = target.Scheme
+		req.URL.Host = target.Host
+		req.Host = target.Host
+		req.URL.Path = singleJoiningSlash(target.Path, req.URL.Path)
+		req.URL.RawQuery = joinQuery(target.RawQuery, req.URL.RawQuery)
+	}
+
+	return &OmniProxy{cfg: cfg, proxy: proxy, target: target}, nil
+}
+
+func (p *OmniProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+		p.handleModels(w)
+		return
+	}
+
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		ct := r.Header.Get("content-type")
+		if strings.Contains(ct, "application/json") {
+			bodyBytes, err := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			if err == nil && len(bodyBytes) > 0 {
+				updated, err := p.rewriteJSON(bodyBytes)
+				if err == nil {
+					r.Body = io.NopCloser(bytes.NewReader(updated))
+					r.ContentLength = int64(len(updated))
+					r.Header.Set("content-length", strconv.FormatInt(int64(len(updated)), 10))
+					r.Header.Set("content-type", "application/json")
+				} else {
+					w.Header().Set("content-type", "application/json; charset=utf-8")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"Invalid JSON body","message":"` + escapeJSON(err.Error()) + `"}`))
+					return
+				}
+			} else {
+				r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			}
+		}
+	}
+
+	p.proxy.ServeHTTP(w, r)
+}
+
+func (p *OmniProxy) handleModels(w http.ResponseWriter) {
+	resp := map[string]any{
+		"object": "list",
+		"data": []any{
+			map[string]any{
+				"id":       "LongCat-Flash-Omni-2603",
+				"object":   "model",
+				"owned_by": "openai",
+			},
+		},
+	}
+	b, _ := json.Marshal(resp)
+	w.Header().Set("content-type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(b)
+}
+
+func (p *OmniProxy) rewriteJSON(body []byte) ([]byte, error) {
+	var data map[string]any
+	if err := json.Unmarshal(body, &data); err != nil {
+		return nil, err
+	}
+
+	model, _ := data["model"].(string)
+	omni := isOmniModel(model)
+
+	if omni {
+		if msgs, ok := data["messages"].([]any); ok {
+			data["messages"] = normalizeMessages(msgs, p.cfg)
+		}
+		if len(p.cfg.OutputModalities) > 0 {
+			if _, exists := data["output_modalities"]; !exists {
+				data["output_modalities"] = stringSliceToAny(p.cfg.OutputModalities)
+			}
+		}
+	}
+
+	out, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func normalizeMessages(messages []any, cfg Config) []any {
+	normalized := make([]any, 0, len(messages))
+
+	for _, raw := range messages {
+		msg, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := msg["role"].(string)
+
+		switch role {
+		case "system":
+			normalized = append(normalized, map[string]any{
+				"role":    "system",
+				"content": toTextArray(joinTextParts(extractAllPossibleText(msg["content"]))),
+			})
+		case "user":
+			normalized = append(normalized, map[string]any{
+				"role":    "user",
+				"content": normalizeUserContent(msg["content"]),
+			})
+		case "assistant":
+			switch cfg.AssistantHackMode {
+			case "assistant_to_user":
+				text := joinTextParts(extractAllPossibleText(msg["content"]))
+				normalized = append(normalized, map[string]any{
+					"role": "user",
+					"content": []any{
+						map[string]any{
+							"type": "text",
+							"text": cfg.AssistantPrefix + text,
+						},
+					},
+				})
+			case "only_system_and_last_user":
+				continue
+			case "none":
+				normalized = append(normalized, map[string]any{
+					"role":    "assistant",
+					"content": toTextArray(joinTextParts(extractAllPossibleText(msg["content"]))),
+				})
+			default:
+				normalized = append(normalized, map[string]any{
+					"role":    "assistant",
+					"content": toTextArray(joinTextParts(extractAllPossibleText(msg["content"]))),
+				})
+			}
+		default:
+			normalized = append(normalized, map[string]any{
+				"role":    "user",
+				"content": toTextArray(joinTextParts(extractAllPossibleText(msg["content"]))),
+			})
+		}
+	}
+
+	if cfg.AssistantHackMode == "only_system_and_last_user" {
+		var systems []any
+		var lastUser any
+		for _, m := range normalized {
+			msg := m.(map[string]any)
+			role, _ := msg["role"].(string)
+			if role == "system" {
+				systems = append(systems, msg)
+			}
+			if role == "user" {
+				lastUser = msg
+			}
+		}
+		result := make([]any, 0, len(systems)+1)
+		result = append(result, systems...)
+		if lastUser != nil {
+			result = append(result, lastUser)
+		}
+		return result
+	}
+
+	return normalized
+}
+
+func normalizeUserContent(content any) []any {
+	switch v := content.(type) {
+	case string:
+		return toTextArray(v)
+	case []any:
+		out := make([]any, 0, len(v))
+		for _, item := range v {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ, _ := m["type"].(string)
+			switch typ {
+			case "text":
+				if s, ok := m["text"].(string); ok {
+					out = append(out, map[string]any{"type": "text", "text": s})
+				}
+			case "image_url":
+				if converted := convertOpenAIImageURL(m); converted != nil {
+					out = append(out, converted)
+				}
+			case "input_image":
+				if normalized := normalizeExistingLongCatImage(m); normalized != nil {
+					out = append(out, normalized)
+				}
+			default:
+				out = append(out, m)
+			}
+		}
+		return out
+	default:
+		return toTextArray("")
+	}
+}
+
+func convertOpenAIImageURL(m map[string]any) map[string]any {
+	raw, ok := m["image_url"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	urlStr, _ := raw["url"].(string)
+	if urlStr == "" {
+		return nil
+	}
+	if strings.HasPrefix(urlStr, "data:image/") {
+		if idx := strings.Index(urlStr, "base64,"); idx >= 0 {
+			base64Data := urlStr[idx+7:]
+			return map[string]any{
+				"type": "input_image",
+				"input_image": map[string]any{
+					"type": "base64",
+					"data": []any{base64Data},
+				},
+			}
+		}
+	}
+	if strings.HasPrefix(urlStr, "http://") || strings.HasPrefix(urlStr, "https://") {
+		return map[string]any{
+			"type": "input_image",
+			"input_image": map[string]any{
+				"type": "url",
+				"data": []any{urlStr},
+			},
+		}
+	}
+	return nil
+}
+
+func normalizeExistingLongCatImage(m map[string]any) map[string]any {
+	img, ok := m["input_image"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	imgType, _ := img["type"].(string)
+	data := img["data"]
+
+	makeObj := func(t string, arr []any) map[string]any {
+		out := map[string]any{
+			"type": "input_image",
+			"input_image": map[string]any{
+				"type": t,
+				"data": arr,
+			},
+		}
+		if ts, ok := img["image_timesecond"].(float64); ok {
+			out["input_image"].(map[string]any)["image_timesecond"] = ts
+		}
+		return out
+	}
+
+	switch imgType {
+	case "base64", "url":
+		switch v := data.(type) {
+		case string:
+			if v != "" {
+				return makeObj(imgType, []any{v})
+			}
+		case []any:
+			filtered := make([]any, 0, len(v))
+			for _, it := range v {
+				if s, ok := it.(string); ok && s != "" {
+					filtered = append(filtered, s)
+				}
+			}
+			if len(filtered) > 0 {
+				return makeObj(imgType, filtered)
+			}
+		}
+	}
+
+	return nil
+}
+
+func extractAllPossibleText(content any) []string {
+	parts := []string{}
+	switch v := content.(type) {
+	case string:
+		parts = append(parts, v)
+	case []any:
+		for _, item := range v {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if s, ok := m["text"].(string); ok && s != "" {
+				parts = append(parts, s)
+				continue
+			}
+			if s, ok := m["transcript"].(string); ok && s != "" {
+				parts = append(parts, s)
+				continue
+			}
+		}
+	}
+	return parts
+}
+
+func joinTextParts(parts []string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "\n")
+}
+
+func toTextArray(text string) []any {
+	return []any{
+		map[string]any{
+			"type": "text",
+			"text": text,
+		},
+	}
+}
+
+func isOmniModel(model string) bool {
+	if model == "" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(model), "omni")
+}
+
+func singleJoiningSlash(a, b string) string {
+	aslash := strings.HasSuffix(a, "/")
+	bslash := strings.HasPrefix(b, "/")
+	switch {
+	case aslash && bslash:
+		return a + b[1:]
+	case !aslash && !bslash:
+		return a + "/" + b
+	}
+	return a + b
+}
+
+func joinQuery(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	return a + "&" + b
+}
+
+func stringSliceToAny(in []string) []any {
+	out := make([]any, 0, len(in))
+	for _, s := range in {
+		out = append(out, s)
+	}
+	return out
+}
+
+func escapeJSON(s string) string {
+	b, _ := json.Marshal(s)
+	if len(b) >= 2 {
+		return string(b[1 : len(b)-1])
+	}
+	return s
+}
