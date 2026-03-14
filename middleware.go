@@ -256,6 +256,9 @@ func (p *OmniProxy) rewriteJSON(body []byte) ([]byte, error) {
 				data["output_modalities"] = stringSliceToAny(p.cfg.OutputModalities)
 			}
 		}
+		if isStreamRequest(data) {
+			ensureStreamUsage(data)
+		}
 	}
 
 	out, err := json.Marshal(data)
@@ -263,6 +266,23 @@ func (p *OmniProxy) rewriteJSON(body []byte) ([]byte, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+func isStreamRequest(data map[string]any) bool {
+	if v, ok := data["stream"].(bool); ok {
+		return v
+	}
+	return false
+}
+
+func ensureStreamUsage(data map[string]any) {
+	if so, ok := data["stream_options"].(map[string]any); ok {
+		so["include_usage"] = true
+		return
+	}
+	data["stream_options"] = map[string]any{
+		"include_usage": true,
+	}
 }
 
 func normalizeMessages(messages []any, cfg Config) []any {
