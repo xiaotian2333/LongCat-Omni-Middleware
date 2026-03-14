@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -22,6 +23,23 @@ type OmniProxy struct {
 	target *url.URL
 }
 
+type StreamChunk struct {
+	Created    int64  `json:"created"`
+	Model      string `json:"model"`
+	Content    string `json:"content"`
+	LastOne    bool   `json:"lastOne"`
+	SessionID  string `json:"session_id"`
+	Choices    []struct {
+		Index        int    `json:"index"`
+		FinishReason string `json:"finish_reason"`
+		Delta        struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+			Type    string `json:"type"`
+		} `json:"delta"`
+	} `json:"choices"`
+}
+
 func NewOmniProxy(cfg Config) (*OmniProxy, error) {
 	if cfg.UpstreamBase == "" {
 		cfg.UpstreamBase = "https://api.longcat.chat/openai"
@@ -41,7 +59,133 @@ func NewOmniProxy(cfg Config) (*OmniProxy, error) {
 		req.URL.RawQuery = joinQuery(target.RawQuery, req.URL.RawQuery)
 	}
 
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if !strings.Contains(resp.Header.Get("content-type"), "text/event-stream") {
+			return nil
+		}
+		return fixStreamResponse(resp)
+	}
+
 	return &OmniProxy{cfg: cfg, proxy: proxy, target: target}, nil
+}
+
+func fixStreamResponse(resp *http.Response) error {
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+
+	var chunks []string
+	scanner := bufio.NewScanner(bytes.NewReader(body))
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+
+	var prevContent string
+	var firstChunk = true
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+
+		data := strings.TrimPrefix(line, "data:")
+		data = strings.TrimSpace(data)
+
+		if data == "[DONE]" {
+			chunks = append(chunks, "data: [DONE]\n\n")
+			continue
+		}
+
+		fixed, newContent := fixChunk(data, prevContent, firstChunk)
+		if fixed != "" {
+			chunks = append(chunks, "data: "+fixed+"\n\n")
+			if newContent != "" {
+				prevContent = newContent
+			}
+			firstChunk = false
+		}
+	}
+
+	newBody := strings.Join(chunks, "")
+	resp.Body = io.NopCloser(strings.NewReader(newBody))
+	resp.ContentLength = int64(len(newBody))
+	resp.Header.Set("content-length", strconv.FormatInt(int64(len(newBody)), 10))
+	return nil
+}
+
+func fixChunk(data, prevContent string, firstChunk bool) (string, string) {
+	data = tryFixBrokenJSON(data)
+
+	var chunk StreamChunk
+	if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+		return "", ""
+	}
+
+	if len(chunk.Choices) == 0 {
+		return "", ""
+	}
+
+	choice := chunk.Choices[0]
+	cumulative := choice.Delta.Content
+
+	if chunk.LastOne || choice.FinishReason == "stop" {
+		return `{"choices":[{"delta":{},"index":0,"finish_reason":"stop"}]}`, ""
+	}
+
+	if cumulative == "" {
+		return "", ""
+	}
+
+	var delta string
+	if firstChunk {
+		delta = cumulative
+	} else {
+		if len(cumulative) > len(prevContent) {
+			delta = cumulative[len(prevContent):]
+		}
+	}
+
+	if delta == "" {
+		return "", cumulative
+	}
+
+	fixed := map[string]any{
+		"choices": []any{
+			map[string]any{
+				"delta": map[string]any{
+					"role":    choice.Delta.Role,
+					"content": delta,
+				},
+				"index":         choice.Index,
+				"finish_reason": nil,
+			},
+		},
+	}
+
+	b, err := json.Marshal(fixed)
+	if err != nil {
+		return "", cumulative
+	}
+	return string(b), cumulative
+}
+
+func tryFixBrokenJSON(data string) string {
+	openBraces := strings.Count(data, "{")
+	closeBraces := strings.Count(data, "}")
+	openBrackets := strings.Count(data, "[")
+	closeBrackets := strings.Count(data, "]")
+
+	for openBraces > closeBraces {
+		data += "}"
+		closeBraces++
+	}
+	for openBrackets > closeBrackets {
+		data += "]"
+		closeBrackets++
+	}
+
+	return data
 }
 
 func (p *OmniProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
