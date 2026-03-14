@@ -12,10 +12,8 @@ import (
 )
 
 type Config struct {
-	UpstreamBase      string
-	OutputModalities  []string
-	AssistantHackMode string // "assistant_to_user", "only_system_and_last_user", "none"
-	AssistantPrefix   string
+	UpstreamBase     string
+	OutputModalities []string
 }
 
 type OmniProxy struct {
@@ -27,12 +25,6 @@ type OmniProxy struct {
 func NewOmniProxy(cfg Config) (*OmniProxy, error) {
 	if cfg.UpstreamBase == "" {
 		cfg.UpstreamBase = "https://api.longcat.chat/openai"
-	}
-	if cfg.AssistantHackMode == "" {
-		cfg.AssistantHackMode = "assistant_to_user"
-	}
-	if cfg.AssistantPrefix == "" {
-		cfg.AssistantPrefix = "[以下内容原本是 assistant 的历史回复]\n"
 	}
 
 	target, err := url.Parse(cfg.UpstreamBase)
@@ -151,31 +143,10 @@ func normalizeMessages(messages []any, cfg Config) []any {
 				"content": normalizeUserContent(msg["content"]),
 			})
 		case "assistant":
-			switch cfg.AssistantHackMode {
-			case "assistant_to_user":
-				text := joinTextParts(extractAllPossibleText(msg["content"]))
-				normalized = append(normalized, map[string]any{
-					"role": "user",
-					"content": []any{
-						map[string]any{
-							"type": "text",
-							"text": cfg.AssistantPrefix + text,
-						},
-					},
-				})
-			case "only_system_and_last_user":
-				continue
-			case "none":
-				normalized = append(normalized, map[string]any{
-					"role":    "assistant",
-					"content": toTextArray(joinTextParts(extractAllPossibleText(msg["content"]))),
-				})
-			default:
-				normalized = append(normalized, map[string]any{
-					"role":    "assistant",
-					"content": toTextArray(joinTextParts(extractAllPossibleText(msg["content"]))),
-				})
-			}
+			normalized = append(normalized, map[string]any{
+				"role":    "system", // 神经美团不能用assistant身份传回去，只能用system或user，后续如果改了这里要改回来
+				"content": normalizeAssistantContentStrict(msg["content"]),
+			})
 		default:
 			normalized = append(normalized, map[string]any{
 				"role":    "user",
@@ -184,28 +155,13 @@ func normalizeMessages(messages []any, cfg Config) []any {
 		}
 	}
 
-	if cfg.AssistantHackMode == "only_system_and_last_user" {
-		var systems []any
-		var lastUser any
-		for _, m := range normalized {
-			msg := m.(map[string]any)
-			role, _ := msg["role"].(string)
-			if role == "system" {
-				systems = append(systems, msg)
-			}
-			if role == "user" {
-				lastUser = msg
-			}
-		}
-		result := make([]any, 0, len(systems)+1)
-		result = append(result, systems...)
-		if lastUser != nil {
-			result = append(result, lastUser)
-		}
-		return result
-	}
-
 	return normalized
+}
+
+func normalizeAssistantContentStrict(content any) []any {
+	// 文档要求 assistant 只支持文本模态，强制过滤为 text 数组。
+	text := joinTextParts(extractAllPossibleText(content))
+	return toTextArray(text)
 }
 
 func normalizeUserContent(content any) []any {

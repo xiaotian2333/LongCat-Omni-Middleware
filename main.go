@@ -10,8 +10,6 @@ import (
 func main() {
 	cfg := Config{
 		UpstreamBase:      getenv("UPSTREAM_BASE", "https://api.longcat.chat/openai"),
-		AssistantHackMode: getenv("ASSISTANT_HACK_MODE", "assistant_to_user"),
-		AssistantPrefix:   getenv("ASSISTANT_PREFIX", "[以下内容原本是 assistant 的历史回复]\n"),
 		OutputModalities:  []string{"text"},
 	}
 
